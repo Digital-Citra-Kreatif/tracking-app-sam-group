@@ -166,22 +166,30 @@ class LoginController
     /**
      * How long until otpz's send limits (config otpz.limits, enforced by
      * BenBjurstrom\Otpz\Actions\CreateOtp::throttle()) allow another code,
-     * as "45 seconds" or "10 minutes".
+     * as "45 seconds" or "10 minutes". Like the limit itself it only counts
+     * codes that were not used to sign in, so it can be longer than otpz's own
+     * estimate, which also starts from used codes.
      */
     private function waitUntilNextCode(int|string|null $userId): string
     {
         $seconds = 0;
 
         foreach ($userId ? config('otpz.limits', []) : [] as $limit) {
-            $window = Otp::query()
+            $counted = Otp::query()
                 ->where('user_id', $userId)
-                ->where('created_at', '>=', now()->subMinutes($limit['minutes']));
+                ->where('status', '!=', OtpStatus::USED)
+                ->where('created_at', '>=', now()->subMinutes($limit['minutes']))
+                ->oldest()
+                ->get(['created_at'])
+                ->pluck('created_at')
+                ->values();
 
-            if ((clone $window)->where('status', '!=', OtpStatus::USED)->count() < $limit['limit']) {
+            if ($counted->count() < $limit['limit']) {
                 continue;
             }
 
-            $availableAt = (clone $window)->oldest()->first()->created_at->copy()->addMinutes($limit['minutes']);
+            // Below the limit again once this code (and every older one) has left the window.
+            $availableAt = $counted[$counted->count() - $limit['limit']]->copy()->addMinutes($limit['minutes']);
             $seconds = max($seconds, (int) ceil(now()->diffInSeconds($availableAt, false)));
         }
 

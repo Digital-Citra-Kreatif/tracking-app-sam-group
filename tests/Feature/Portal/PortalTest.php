@@ -337,7 +337,18 @@ class PortalTest extends TestCase
 
     public function test_another_browser_is_told_how_long_to_wait_instead_of_getting_the_code_screen(): void
     {
+        $this->freezeTime();
         $user = $this->portalUser();
+
+        // A code used to sign in 40 seconds ago does not count towards the limit,
+        // so it must not shorten the wait either.
+        $used = $user->otps()->create([
+            'code' => 'USEDCODE01',
+            'status' => OtpStatus::USED,
+            'ip_address' => '127.0.0.1',
+            'remember' => false,
+        ]);
+        Otp::query()->whereKey($used->getKey())->update(['created_at' => now()->subSeconds(40)]);
 
         $this->withCookie(config('session.cookie'), Str::random(40))
             ->post(route('customer.login.send'), ['email' => $user->email])
@@ -354,9 +365,9 @@ class PortalTest extends TestCase
 
         $message = (string) session('errors')->first('email');
 
-        $this->assertMatchesRegularExpression('/Please wait \d+ seconds/', $message);
+        $this->assertStringContainsString('Please wait 60 seconds', $message);
         $this->assertStringContainsString('Spam', $message);
-        $this->assertSame(1, Otp::query()->where('user_id', $user->getKey())->count());
+        $this->assertSame(2, Otp::query()->where('user_id', $user->getKey())->count());
     }
 
     public function test_an_expired_code_is_not_offered_again_when_the_half_hour_limit_is_reached(): void
