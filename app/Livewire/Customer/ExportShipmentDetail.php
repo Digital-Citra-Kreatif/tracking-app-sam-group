@@ -7,7 +7,8 @@
  * - Shows the customer-visible shipment facts, the sailing card (fields
  *   lifted from reached timeline steps), the shipment-level journey
  *   timeline and the container accordions (summary + per-step progress
- *   from ShipmentTimeline::forContainers()).
+ *   from ShipmentTimeline::forContainers()), in the order the containers
+ *   were added, like the admin B/L Containers tab.
  * - Lists every note on the shipment in the Notes card; container notes
  *   are not shown.
  * How to use: route customer.export-shipments.show.
@@ -42,7 +43,8 @@ class ExportShipmentDetail extends Component
             ->with([
                 'attachments' => fn ($query) => $query->where('is_customer_visible', true),
             ])
-            ->orderBy('container_number')
+            ->orderBy('created_at')
+            ->orderBy('id')
             ->get();
 
         $timeline = app(ShipmentTimeline::class);

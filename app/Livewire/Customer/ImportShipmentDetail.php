@@ -7,7 +7,8 @@
  * - Shows the customer-visible shipment facts, the sailing card (fields
  *   lifted from reached timeline steps), the shipment-level journey
  *   timeline and the container accordions (summary + per-step progress
- *   from ShipmentTimeline::forContainers()).
+ *   from ShipmentTimeline::forContainers()), in the order the containers
+ *   were added, like the admin B/L Containers tab.
  * - The customer can confirm the draft PIB (sets the confirmation checklist)
  *   or request a revision, which stores a customer-authored note on the
  *   shipment and writes the activity log. Both actions exist only while the
@@ -132,7 +133,8 @@ class ImportShipmentDetail extends Component
                 'attachments' => fn ($query) => $query->where('is_customer_visible', true),
                 'hsCodes',
             ])
-            ->orderBy('container_number')
+            ->orderBy('created_at')
+            ->orderBy('id')
             ->get();
 
         $timeline = app(ShipmentTimeline::class);

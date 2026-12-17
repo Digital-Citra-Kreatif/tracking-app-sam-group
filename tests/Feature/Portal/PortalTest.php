@@ -719,6 +719,40 @@ class PortalTest extends TestCase
             ->assertOk();
     }
 
+    public function test_shipment_pages_list_containers_in_the_order_they_were_added(): void
+    {
+        $user = $this->portalUser();
+        $company = $user->companies()->firstOrFail();
+
+        $this->actingAs($user);
+
+        foreach ([
+            [ExportShipmentDetail::class, 'exportShipment', $this->exportShipmentFor($company, 'BL-EXP-ORDER')],
+            [ImportShipmentDetail::class, 'importShipment', $this->importShipmentFor($company, 'BL-IMP-ORDER')],
+        ] as [$page, $parameter, $shipment]) {
+            $first = $shipment->containers()->firstOrFail();
+            $expected = [$first->container_number];
+
+            // Added later, with numbers that sort before, between and after each other.
+            foreach (['ZZZU9000001', 'AAAU9000002', 'MMMU9000003'] as $number) {
+                $this->travel(1)->minutes();
+
+                $container = $first->replicate();
+                $container->container_number = $number;
+                $container->save();
+
+                $expected[] = $number;
+            }
+
+            $html = Livewire::test($page, [$parameter => $shipment->getKey()])->assertOk()->html();
+
+            // The first mention of each number is its row in the containers table.
+            $positions = collect($expected)->mapWithKeys(fn (string $number): array => [$number => strpos($html, $number)]);
+
+            $this->assertSame($expected, $positions->sort()->keys()->all(), class_basename($page));
+        }
+    }
+
     public function test_shipment_pages_render_container_details_without_new_tab_links(): void
     {
         $user = $this->portalUser();
