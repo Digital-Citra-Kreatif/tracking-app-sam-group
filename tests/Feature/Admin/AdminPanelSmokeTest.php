@@ -9,6 +9,7 @@
  *   the company relation managers.
  * - Guards container lists against a shipment whose B/L number is still null.
  * - Checks B/L tables list container numbers as links to the container edit page.
+ * - Checks the B/L Containers tab lists containers in the order they were added.
  * How to use: `php artisan test --filter=AdminPanelSmokeTest`.
  * How to extend: Add create/edit page assertions as resources grow.
  */
@@ -1238,6 +1239,36 @@ class AdminPanelSmokeTest extends TestCase
             $shipmentHsCodeIds,
             $container->hsCodes()->pluck('hs_codes.id')->sort()->values()->all(),
         );
+    }
+
+    public function test_bl_containers_tab_lists_containers_in_the_order_they_were_added(): void
+    {
+        $this->actingAs($this->admin());
+
+        foreach ([
+            EditExportShipment::class => ExportShipment::query()->where('bl_number', 'BL-EXP-0001')->firstOrFail(),
+            EditImportShipment::class => ImportShipment::query()->where('bl_number', 'BL-IMP-0001')->firstOrFail(),
+        ] as $page => $shipment) {
+            $template = $shipment->containers()->firstOrFail();
+
+            // A later batch whose numbers sort before, between and after each other:
+            // it must stay together at the end, in the order it was added.
+            $added = collect(['ZZZU9000001', 'AAAU9000002', 'MMMU9000003'])
+                ->map(function (string $number) use ($template): string {
+                    $this->travel(1)->minutes();
+
+                    $container = $template->replicate();
+                    $container->container_number = $number;
+                    $container->save();
+
+                    return "record-{$container->getKey()}";
+                })
+                ->all();
+
+            $keys = array_keys(Livewire::test($page, ['record' => $shipment->getRouteKey()])->get('data.containers'));
+
+            $this->assertSame($added, array_slice($keys, -3), class_basename($page));
+        }
     }
 
     public function test_add_container_action_appends_a_row_and_seeds_its_cargo(): void

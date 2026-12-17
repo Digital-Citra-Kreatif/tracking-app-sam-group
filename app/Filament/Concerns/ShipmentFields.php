@@ -221,6 +221,11 @@ class ShipmentFields
      * records. The repeater carries the `bl-containers` class so the panel
      * theme can tint each item header.
      *
+     * Containers are listed in the order they were added (created_at, then id),
+     * so a later batch stays together at the end. Without an explicit order,
+     * SQLite returned them in container-number order (the per-shipment unique
+     * index), which scattered new containers among the earlier ones.
+     *
      * @param  list<Field>  $itemFields
      * @param  list<Component>  $headerComponents
      * @param  (Closure(array<string, mixed>, ImportShipment): array<string, mixed>)|null  $seedItemState
@@ -234,7 +239,7 @@ class ShipmentFields
         ?Closure $seedItemState = null,
     ): Tab {
         $repeater = Repeater::make('containers')
-            ->relationship()
+            ->relationship(modifyQueryUsing: fn (Builder $query): Builder => $query->orderBy('created_at')->orderBy('id'))
             ->defaultItems(0)
             ->extraAttributes(['class' => 'bl-containers'])
             ->itemLabel(function ($container): string {
