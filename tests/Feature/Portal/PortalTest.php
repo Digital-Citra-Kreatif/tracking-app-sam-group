@@ -6,6 +6,8 @@
  * What it does:
  * - Covers login routing, the no-registration OTP rule, the signed verify step
  *   (including posting through the rendered form), the attempt rate limiter,
+ *   the code-request throttle (a double click continues to the code screen,
+ *   other browsers and expired codes get a wait-time message),
  *   the Export/Import dashboard tabs, per-customer scoping, shipment/container
  *   search, Import/Export container progress steps, row chips, the
  *   sailing information card, the POD / Vessel arrival dashboard column and
@@ -40,10 +42,12 @@ use App\Services\ShipmentTimeline;
 use App\Services\ShipmentTimelineEntry;
 use BenBjurstrom\Otpz\Actions\CreateOtp;
 use BenBjurstrom\Otpz\Actions\SendOtp;
+use BenBjurstrom\Otpz\Enums\OtpStatus;
 use BenBjurstrom\Otpz\Models\Otp;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Livewire\Livewire;
 use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 use Tests\TestCase;
@@ -294,6 +298,99 @@ class PortalTest extends TestCase
     public function test_the_attempt_limit_defaults_to_eight(): void
     {
         $this->assertSame(8, config('otpz.max_attempts'));
+    }
+
+    public function test_a_double_submitted_code_request_continues_to_the_code_screen(): void
+    {
+        $user = $this->portalUser();
+        $first = $this->openVerifyForm($user);
+
+        $this->assertNotSame('', $first['code']);
+
+        // A second click within the one-code-per-minute limit must not show the
+        // throttle error: the code from the first click is already on its way.
+        $location = $this->post(route('customer.login.send'), ['email' => $user->email])
+            ->assertRedirect()
+            ->assertSessionHasNoErrors()
+            ->headers->get('Location');
+
+        $this->assertStringContainsString('/login/verify/', (string) $location);
+        $this->assertSame(1, Otp::query()->where('user_id', $user->getKey())->count());
+
+        parse_str((string) parse_url((string) $location, PHP_URL_QUERY), $query);
+        $sessionId = (string) ($query['sessionId'] ?? '');
+
+        $html = (string) $this->withCookie(config('session.cookie'), $sessionId)
+            ->get($location)
+            ->assertOk()
+            ->assertSee('We already sent a code to your email.')
+            ->getContent();
+
+        preg_match('/<form[^>]+action="([^"]+)"/', $html, $actionMatch);
+
+        // The code from the first click signs in through the screen of the second.
+        $this->post(html_entity_decode($actionMatch[1] ?? ''), ['code' => $first['code'], 'sessionId' => $sessionId])
+            ->assertRedirect(route('customer.dashboard'));
+
+        $this->assertAuthenticatedAs($user);
+    }
+
+    public function test_another_browser_is_told_how_long_to_wait_instead_of_getting_the_code_screen(): void
+    {
+        $user = $this->portalUser();
+
+        $this->withCookie(config('session.cookie'), Str::random(40))
+            ->post(route('customer.login.send'), ['email' => $user->email])
+            ->assertRedirect();
+
+        // Same network, different browser session: otpz's rule that a code is
+        // entered in the session that requested it must still hold.
+        $location = $this->withCookie(config('session.cookie'), Str::random(40))
+            ->post(route('customer.login.send'), ['email' => $user->email])
+            ->assertSessionHasErrors('email')
+            ->headers->get('Location');
+
+        $this->assertStringNotContainsString('/login/verify/', (string) $location);
+
+        $message = (string) session('errors')->first('email');
+
+        $this->assertMatchesRegularExpression('/Please wait \d+ seconds/', $message);
+        $this->assertStringContainsString('Spam', $message);
+        $this->assertSame(1, Otp::query()->where('user_id', $user->getKey())->count());
+    }
+
+    public function test_an_expired_code_is_not_offered_again_when_the_half_hour_limit_is_reached(): void
+    {
+        $user = $this->portalUser();
+        $browser = Str::random(40);
+
+        $this->withCookie(config('session.cookie'), $browser)
+            ->post(route('customer.login.send'), ['email' => $user->email])
+            ->assertRedirect();
+
+        // Six minutes later that code has expired; with four earlier codes the
+        // account has used up its five codes per thirty minutes.
+        $this->travel(6)->minutes();
+
+        foreach ([20, 18, 16, 14] as $minutesAgo) {
+            $otp = $user->otps()->create([
+                'code' => 'EARLIER'.$minutesAgo,
+                'status' => OtpStatus::SUPERSEDED,
+                'ip_address' => '127.0.0.1',
+                'remember' => false,
+            ]);
+
+            Otp::query()->whereKey($otp->getKey())->update(['created_at' => now()->subMinutes($minutesAgo)]);
+        }
+
+        $location = $this->withCookie(config('session.cookie'), $browser)
+            ->post(route('customer.login.send'), ['email' => $user->email])
+            ->assertSessionHasErrors('email')
+            ->headers->get('Location');
+
+        $this->assertStringNotContainsString('/login/verify/', (string) $location);
+        $this->assertStringContainsString('Please wait 10 minutes', (string) session('errors')->first('email'));
+        $this->assertSame(5, Otp::query()->where('user_id', $user->getKey())->count());
     }
 
     public function test_seeded_companies_and_users_are_many_to_many(): void

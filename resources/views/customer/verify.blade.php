@@ -2,6 +2,8 @@
      Responsibility: Customer portal code-entry step of the passwordless login.
      What it does: shows the brand mark and posts the one-time code back to the
        current (signed) URL; in local development it also displays the code.
+       Shows a status notice (e.g. "We already sent a code") when the login
+       form sends the customer back to a code that is still valid.
        Posting to request()->fullUrl() keeps the signature intact -- using the
        route() helper here would drop it and the request would be rejected.
      How to use: served by LoginController@showVerify.
@@ -28,6 +30,12 @@
                 <p class="mt-2 text-sm text-slate-500">
                     We emailed you a code. It expires in {{ config('otpz.expiration', 5) }} minutes.
                 </p>
+
+                @if (session('status'))
+                    <div class="mt-4 rounded-md border border-brand-200 bg-brand-50 p-3 text-sm text-brand-800" role="status">
+                        {{ session('status') }}
+                    </div>
+                @endif
 
                 @if ($devCode)
                     <div class="mt-4 rounded-md border border-brand-200 bg-brand-50 p-3 text-sm text-brand-800">

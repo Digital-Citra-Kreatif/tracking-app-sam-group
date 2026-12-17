@@ -9,6 +9,10 @@
  * - Verification uses App\Support\Otp\ConfigurableAttemptOtp, which enforces the
  *   signed URL, session lock, expiry, one-time use and a configurable attempt cap.
  * - Failures render as friendly messages on the form instead of a raw 403.
+ * - otpz allows one code per minute (3 per 5 and 5 per 30 minutes). When that
+ *   limit trips while the code this browser requested is still valid (a double
+ *   click), the customer continues to that code's screen; otherwise the error
+ *   says how long to wait and to check the Spam folder.
  * - A cache-backed rate limiter (OTPZ_MAX_ATTEMPTS, default 8) limits how often
  *   codes may be guessed from one IP, across codes. It is cleared on success and
  *   deliberately NOT cleared when a new code is requested, so requesting more
@@ -22,15 +26,18 @@ namespace App\Http\Controllers\Customer;
 use App\Models\User;
 use App\Support\Otp\ConfigurableAttemptOtp;
 use BenBjurstrom\Otpz\Actions\SendOtp;
+use BenBjurstrom\Otpz\Enums\OtpStatus;
 use BenBjurstrom\Otpz\Exceptions\OtpAttemptException;
 use BenBjurstrom\Otpz\Exceptions\OtpThrottleException;
 use BenBjurstrom\Otpz\Models\Otp;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\URL;
+use Illuminate\Support\Str;
 use Illuminate\View\View;
 use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 
@@ -43,6 +50,10 @@ class LoginController
 
     /**
      * Send a one-time password and continue to the signed verify screen.
+     *
+     * When otpz's send limit trips because this browser already requested a
+     * code that is still valid (a double click, a resubmitted form), the
+     * customer continues to that code's screen instead of seeing an error.
      */
     public function send(Request $request): RedirectResponse
     {
@@ -50,11 +61,26 @@ class LoginController
             'email' => ['required', 'string', 'email', 'max:255'],
         ]);
 
+        $userId = User::query()->where('email', $data['email'])->value('id');
+        $codeRequest = $this->rememberCodeRequest($request, $userId);
+
         try {
             $otp = app(SendOtp::class)->handle($data['email']);
         } catch (OtpThrottleException) {
+            $pendingOtp = $this->pendingOtpFromThisBrowser($request, $userId, $codeRequest);
+
+            if ($pendingOtp) {
+                $validUntil = $pendingOtp->created_at->copy()->addMinutes($this->expirationMinutes());
+
+                return $this->verifyRedirect($request, $pendingOtp->getKey())->with(
+                    'status',
+                    'We already sent a code to your email. Enter it below; it is valid until '.$validUntil->format('H:i T').'.',
+                );
+            }
+
             return back()
-                ->withErrors(['email' => 'Too many codes requested. Please wait a moment and try again.'])
+                ->withErrors(['email' => 'Too many codes requested. Please wait '.$this->waitUntilNextCode($userId)
+                    .' before requesting another one, and check your inbox (including the Spam or Promotions folder) for the latest code we sent.'])
                 ->onlyInput('email');
         } catch (TransportExceptionInterface $exception) {
             // A mail provider outage (e.g. Mailgun 401) must never 500 the
@@ -69,7 +95,7 @@ class LoginController
             // continue to the verify screen where the code is shown anyway.
             if (config('otpz.expose_in_dev') && in_array(app()->environment(), ['local', 'testing'], true)) {
                 $otp = Otp::query()
-                    ->where('user_id', User::query()->where('email', $data['email'])->value('id'))
+                    ->where('user_id', $userId)
                     ->latest('id')
                     ->first();
 
@@ -84,6 +110,95 @@ class LoginController
         }
 
         return $this->verifyRedirect($request, $otp->getKey());
+    }
+
+    /**
+     * Remembers, for one code lifetime, when this browser session first asked
+     * for a code for this account and which code was active at that moment. It
+     * is stored before the slow mail send, so the second request of a double
+     * click already finds it.
+     *
+     * @return array{at: int, active: string|null}|null
+     */
+    private function rememberCodeRequest(Request $request, int|string|null $userId): ?array
+    {
+        if (! $userId) {
+            return null;
+        }
+
+        $key = 'customer-login-request|'.$request->session()->getId().'|'.$userId;
+        $codeRequest = [
+            'at' => now()->getTimestamp(),
+            'active' => Otp::query()->where('user_id', $userId)->where('status', OtpStatus::ACTIVE)->value('id'),
+        ];
+
+        Cache::add($key, $codeRequest, now()->addMinutes($this->expirationMinutes()));
+
+        return Cache::get($key, $codeRequest);
+    }
+
+    /**
+     * The code this browser is waiting for: the account's active, unexpired
+     * code, requested from this IP after this session first asked and not the
+     * one that was already active then. Any other browser gets the wait-time
+     * message instead, which keeps otpz's rule that a code is entered in the
+     * session that requested it.
+     *
+     * @param  array{at: int, active: string|null}|null  $codeRequest
+     */
+    private function pendingOtpFromThisBrowser(Request $request, int|string|null $userId, ?array $codeRequest): ?Otp
+    {
+        if (! $userId || ! $codeRequest) {
+            return null;
+        }
+
+        return Otp::query()
+            ->where('user_id', $userId)
+            ->where('status', OtpStatus::ACTIVE)
+            ->where('ip_address', $request->ip())
+            ->where('created_at', '>=', now()->setTimestamp($codeRequest['at']))
+            ->where('created_at', '>', now()->subMinutes($this->expirationMinutes()))
+            ->when($codeRequest['active'], fn ($query, $activeId) => $query->whereKeyNot($activeId))
+            ->latest()
+            ->first();
+    }
+
+    /**
+     * How long until otpz's send limits (config otpz.limits, enforced by
+     * BenBjurstrom\Otpz\Actions\CreateOtp::throttle()) allow another code,
+     * as "45 seconds" or "10 minutes".
+     */
+    private function waitUntilNextCode(int|string|null $userId): string
+    {
+        $seconds = 0;
+
+        foreach ($userId ? config('otpz.limits', []) : [] as $limit) {
+            $window = Otp::query()
+                ->where('user_id', $userId)
+                ->where('created_at', '>=', now()->subMinutes($limit['minutes']));
+
+            if ((clone $window)->where('status', '!=', OtpStatus::USED)->count() < $limit['limit']) {
+                continue;
+            }
+
+            $availableAt = (clone $window)->oldest()->first()->created_at->copy()->addMinutes($limit['minutes']);
+            $seconds = max($seconds, (int) ceil(now()->diffInSeconds($availableAt, false)));
+        }
+
+        $seconds = $seconds > 0 ? $seconds : 60;
+
+        if ($seconds <= 60) {
+            return $seconds.' '.Str::plural('second', $seconds);
+        }
+
+        $minutes = (int) ceil($seconds / 60);
+
+        return $minutes.' '.Str::plural('minute', $minutes);
+    }
+
+    private function expirationMinutes(): int
+    {
+        return (int) config('otpz.expiration', 5);
     }
 
     /**
