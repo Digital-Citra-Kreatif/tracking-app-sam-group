@@ -8,6 +8,8 @@
  *   containers, HS codes, roles, received-by) so a CSV holds
  *   the complete record, not just the on-screen columns.
  * - Flattens related rows into a single cell (comma separated / newline safe).
+ * - Writes enum values as their labels: `label()` on the app's own enums,
+ *   `getLabel()` on the milestone enums (they implement Filament's HasLabel).
  * How to use: `TableExportColumns::for(TableExportColumns::EXPORT_SHIPMENTS)`
  *   inside `ExportAction::make()->exports([...])`.
  * How to extend: add a resource key + method; both the table and tests use it.
@@ -146,7 +148,7 @@ class TableExportColumns
             Column::make('shipment.bl_number')->heading('Shipment B/L number'),
             Column::make('shipment.company.name')->heading('Company'),
             self::relationColumn('shipment.status', 'Shipment status', fn ($record): string => (string) $record->shipment?->status?->label()),
-            self::relationColumn('shipment.current_milestone', 'Shipment milestone', fn ($record): string => (string) $record->shipment?->current_milestone?->label()),
+            self::relationColumn('shipment.current_milestone', 'Shipment milestone', fn ($record): string => (string) $record->shipment?->current_milestone?->getLabel()),
         ];
     }
 
@@ -170,7 +172,7 @@ class TableExportColumns
             Column::make('shipment.bl_number')->heading('Shipment B/L number'),
             Column::make('shipment.company.name')->heading('Company'),
             self::relationColumn('shipment.status', 'Shipment status', fn ($record): string => (string) $record->shipment?->status?->label()),
-            self::relationColumn('shipment.current_milestone', 'Shipment milestone', fn ($record): string => (string) $record->shipment?->current_milestone?->label()),
+            self::relationColumn('shipment.current_milestone', 'Shipment milestone', fn ($record): string => (string) $record->shipment?->current_milestone?->getLabel()),
             self::relationColumn('hsCodes.code', 'HS codes', fn ($record): string => $record->hsCodes->pluck('code')->implode(', ')),
         ];
     }

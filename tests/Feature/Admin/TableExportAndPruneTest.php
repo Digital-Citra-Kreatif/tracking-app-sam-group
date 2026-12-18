@@ -10,12 +10,16 @@
  *   takes their child rows (containers, logs) with them.
  * - Guards B/L list column regressions: searchable AJU number everywhere and a
  *   first-position searchable DO number on the export lists.
+ * - Proves the container exports write the shipment status and milestone
+ *   labels (a milestone used to crash the whole export).
  * How to use: `php artisan test --filter=TableExportAndPruneTest`.
  * How to extend: add a table to the data providers when it gains the actions.
  */
 
 namespace Tests\Feature\Admin;
 
+use App\Enums\ExportMilestone;
+use App\Enums\ImportMilestone;
 use App\Filament\Concerns\TableExportColumns;
 use App\Filament\Resources\Companies\Pages\EditCompany;
 use App\Filament\Resources\Companies\Pages\ListCompanies;
@@ -262,6 +266,45 @@ class TableExportAndPruneTest extends TestCase
         );
         $this->assertArrayHasKey('deleted_at', $row);
         $this->assertArrayNotHasKey('password', $row);
+    }
+
+    /**
+     * The container exports write the parent shipment's status and milestone
+     * labels. Milestones only implement Filament's `getLabel()`, so an export of
+     * any container whose shipment had a milestone used to fail with a 500.
+     *
+     * @return array<string, array{0: string, 1: class-string, 2: class-string, 3: ExportMilestone|ImportMilestone}>
+     */
+    public static function containerExports(): array
+    {
+        return [
+            'export containers' => [TableExportColumns::EXPORT_CONTAINERS, ListExportContainers::class, ExportShipment::class, ExportMilestone::GateInCy],
+            'import containers' => [TableExportColumns::IMPORT_CONTAINERS, ListImportContainers::class, ImportShipment::class, ImportMilestone::CheckingDocument],
+        ];
+    }
+
+    /**
+     * @param  class-string  $page
+     * @param  class-string<ExportShipment|ImportShipment>  $shipmentModel
+     */
+    #[DataProvider('containerExports')]
+    public function test_container_export_writes_the_shipment_status_and_milestone(string $key, string $page, string $shipmentModel, ExportMilestone|ImportMilestone $milestone): void
+    {
+        $this->actingAs($this->user(Role::ADMIN));
+
+        $shipment = $shipmentModel::query()->whereHas('containers')->firstOrFail();
+        $shipment->update(['current_milestone' => $milestone]);
+        $container = $shipment->containers()->with('shipment')->firstOrFail();
+
+        $export = ExcelExport::make('export')
+            ->withColumns(TableExportColumns::for($key))
+            ->hydrate(Livewire::test($page)->instance());
+
+        $row = $export->map($container);
+
+        $this->assertSame($milestone->getLabel(), $row['shipment.current_milestone']);
+        $this->assertSame((string) $shipment->status?->label(), $row['shipment.status']);
+        $this->assertSame($shipment->bl_number, $row['shipment.bl_number']);
     }
 
     public function test_shipment_tables_show_created_and_updated_instead_of_eta(): void
